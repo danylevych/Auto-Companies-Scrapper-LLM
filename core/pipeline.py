@@ -4,6 +4,8 @@ from pathlib import Path
 from typing import List, Dict, Set, Optional
 from datetime import datetime
 from tqdm import tqdm
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock
 
 from modules.query_generator.query_generator import QueryGenerator
 from modules.search.serper_search import SerperSearch
@@ -22,6 +24,8 @@ class ScrapingPipeline:
                  web_scraper: WebScraper,
                  output_dir: str = "output",
                  batch_size: int = 50,
+                 max_workers: int = 5,
+                 sites_per_batch: int = 10
                 ):
         """
         Initialize the scraping pipeline
@@ -31,21 +35,66 @@ class ScrapingPipeline:
         :param web_scraper: Web scraper instance
         :param output_dir: Directory to save results
         :param batch_size: Number of companies to process before saving
+        :param max_workers: Number of threads for concurrent processing
+        :param sites_per_batch: Number of sites to process in each threaded batch
         """
         self.query_generator = query_generator
         self.search_engine = search_engine
         self.web_scraper = web_scraper
         self.output_dir = Path(output_dir)
         self.batch_size = batch_size
+        self.max_workers = max_workers
+        self.sites_per_batch = sites_per_batch
 
         # Create output directory
         self.output_dir.mkdir(exist_ok=True)
 
-        # For deduplication
+        # For deduplication and thread safety
         self.seen_companies: Set[str] = set()
         self.all_companies: List[CompanyInfo] = []
+        self._companies_lock = Lock()
+        self._seen_lock = Lock()
 
         logger.info(f"Pipeline initialized with output directory: {self.output_dir}")
+        logger.info(f"Threading enabled with {max_workers} workers, {sites_per_batch} sites per batch")
+
+    def update_threading_config(self, max_workers: int = None, sites_per_batch: int = None, scraper_workers: int = None, request_delay: float = None):
+        """
+        Update threading configuration dynamically
+
+        :param max_workers: Number of threads for pipeline processing
+        :param sites_per_batch: Number of sites to process in each threaded batch
+        :param scraper_workers: Number of threads for web scraper
+        :param request_delay: Delay between requests in seconds
+        """
+        if max_workers is not None:
+            self.max_workers = max_workers
+            logger.info(f"Updated pipeline max_workers to {max_workers}")
+
+        if sites_per_batch is not None:
+            self.sites_per_batch = sites_per_batch
+            logger.info(f"Updated sites_per_batch to {sites_per_batch}")
+
+        if scraper_workers is not None:
+            self.web_scraper.max_workers = scraper_workers
+            logger.info(f"Updated web scraper max_workers to {scraper_workers}")
+
+        if request_delay is not None:
+            self.web_scraper.request_delay = request_delay
+            logger.info(f"Updated web scraper request_delay to {request_delay}")
+
+    def get_threading_stats(self) -> Dict[str, int]:
+        """
+        Get current threading configuration
+
+        :return: Dictionary with current threading settings
+        """
+        return {
+            "pipeline_max_workers": self.max_workers,
+            "sites_per_batch": self.sites_per_batch,
+            "scraper_max_workers": self.web_scraper.max_workers,
+            "request_delay": self.web_scraper.request_delay
+        }
 
     def _generate_company_hash(self, company: CompanyInfo) -> str:
         """
@@ -59,7 +108,7 @@ class ScrapingPipeline:
 
     def _deduplicate_companies(self, companies: List[CompanyInfo]) -> List[CompanyInfo]:
         """
-        Remove duplicate companies from the list
+        Remove duplicate companies from the list (thread-safe)
 
         :param companies: List of CompanyInfo objects
         :return: Deduplicated list
@@ -67,9 +116,10 @@ class ScrapingPipeline:
         unique_companies = []
         for company in companies:
             company_hash = self._generate_company_hash(company)
-            if company_hash not in self.seen_companies:
-                self.seen_companies.add(company_hash)
-                unique_companies.append(company)
+            with self._seen_lock:
+                if company_hash not in self.seen_companies:
+                    self.seen_companies.add(company_hash)
+                    unique_companies.append(company)
 
         return unique_companies
 
@@ -156,7 +206,7 @@ class ScrapingPipeline:
 
         # Step 1: Generate search queries
         logger.info("Step 1: Generating search queries...")
-        queries = self.query_generator.generate(user_query, num_queries)
+        queries = self.query_generator.generate(user_query, num_queries, location)
         logger.info(f"Generated {len(queries)} queries")
 
         if not queries:
@@ -188,16 +238,25 @@ class ScrapingPipeline:
         batch_companies = []
         batch_num = 1
 
-        for result in tqdm(all_search_results, desc="Processing websites"):
+        # Process sites in batches using threading
+        sites_data = [(result.website, result.title) for result in all_search_results]
+
+        # Split sites into batches for threaded processing
+        for i in tqdm(range(0, len(sites_data), self.sites_per_batch), desc="Processing site batches"):
+            batch_sites = sites_data[i:i + self.sites_per_batch]
+
             try:
-                company_infos = self.web_scraper.process_site(result.website, result.title, location)
+                # Process this batch of sites concurrently
+                batch_company_infos = self.web_scraper.process_sites_batch(batch_sites, location, user_query)
 
-                if company_infos:
-                    unique_companies = self._deduplicate_companies(company_infos)
+                if batch_company_infos:
+                    unique_companies = self._deduplicate_companies(batch_company_infos)
                     batch_companies.extend(unique_companies)
-                    self.all_companies.extend(unique_companies)
 
-                    logger.info(f"Extracted {len(unique_companies)} unique companies from {result.website}")
+                    with self._companies_lock:
+                        self.all_companies.extend(unique_companies)
+
+                    logger.info(f"Batch extracted {len(unique_companies)} unique companies from {len(batch_sites)} sites")
 
                 if len(batch_companies) >= self.batch_size:
                     self._save_batch(batch_companies, batch_num)
@@ -205,7 +264,7 @@ class ScrapingPipeline:
                     batch_num += 1
 
             except Exception as e:
-                logger.error(f"Error processing {result.website}: {e}")
+                logger.error(f"Error processing batch of {len(batch_sites)} sites: {e}")
                 continue
 
         if batch_companies:
@@ -235,7 +294,8 @@ class ScrapingPipeline:
 
             for company in companies:
                 company_hash = self._generate_company_hash(company)
-                self.seen_companies.add(company_hash)
+                with self._seen_lock:
+                    self.seen_companies.add(company_hash)
 
             logger.info(f"Loaded {len(companies)} existing companies from {filepath}")
             return companies

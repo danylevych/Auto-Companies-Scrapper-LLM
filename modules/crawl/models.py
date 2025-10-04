@@ -24,6 +24,7 @@ class BaseCompanyInfo(BaseModel):
     description: Optional[str] = Field(None, description="Company description up to 200 characters (aggregate)")
     linkedin: Optional[str] = Field(None, description="LinkedIn profile URL (extract)")
     size: Optional[CompanySize] = Field(None, description="Company size (extract or aggregate)")
+    is_relevant: Optional[int] = Field(None, description="Is relevant to the location? (1 for yes, 0 for no)")
 
 
 class CompanyInfo(BaseCompanyInfo):

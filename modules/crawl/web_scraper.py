@@ -5,6 +5,9 @@ from typing import List, Optional
 from bs4 import BeautifulSoup
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, ValidationError
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock
+import time
 
 from tenacity import (
     retry,
@@ -40,9 +43,14 @@ class WebScraper(BaseCrawler):
                  api_key: str,
                  model: str = "gpt-4",
                  temperature: float = 0.1,
-                 llm_parameters: Optional[dict] = None
+                 llm_parameters: Optional[dict] = None,
+                 max_workers: int = 10,
+                 request_delay: float = 0.5
                 ):
         self.ua = UserAgent()
+        self.max_workers = max_workers
+        self.request_delay = request_delay
+        self._request_lock = Lock()
 
         self.llm = ChatOpenAI(
             api_key=api_key,
@@ -53,17 +61,21 @@ class WebScraper(BaseCrawler):
 
     @retry(
         wait=wait_exponential(multiplier=1, min=4, max=60),
-        stop=stop_after_attempt(5),
+        stop=stop_after_attempt(2),
         retry=retry_if_exception_type((requests.RequestException, ValidationError, )),
         reraise=False
     )
     def _get_html_content(self, url: str) -> Optional[str]:
         """
-        Fetch HTML content from URL
+        Fetch HTML content from URL with rate limiting
 
         :param url: Website URL
         :return: HTML content as string or None if failed
         """
+        # Rate limiting to be respectful to servers
+        with self._request_lock:
+            time.sleep(self.request_delay)
+
         headers = {
             'User-Agent': self.ua.random,
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -155,7 +167,7 @@ class WebScraper(BaseCrawler):
 
         return list(set(addresses))
 
-    def _extract_by_llm(self, soup: BeautifulSoup, location: str) -> Optional[BaseCompanyInfo]:
+    def _extract_by_llm(self, soup: BeautifulSoup, location: str, user_query: str) -> Optional[BaseCompanyInfo]:
         """
         Extract company information using LLM
 
@@ -169,14 +181,14 @@ class WebScraper(BaseCrawler):
                 get_company_info_extraction_prompt(),
                 self.llm,
                 BaseCompanyInfo,
-                {"html_content": text, "location": location}
+                {"html_content": text, "location": location, "user_query": user_query}
             )
             return response
         except Exception as e:
             logger.error(f"Error invoking LLM for company info extraction: {e}")
             return None
 
-    def extract_company_info(self, url: str, title: str, location: str="NOT PROVIDED") -> Optional[CompanyInfo]:
+    def extract_company_info(self, url: str, title: str, location: str="NOT PROVIDED", user_query: str="NOT PROVIDED") -> Optional[CompanyInfo]:
         """
         Extract company information from a company website
 
@@ -199,7 +211,7 @@ class WebScraper(BaseCrawler):
             # Extract company name from title or h1 tag
             company_name = title
 
-            base_company_info = self._extract_by_llm(soup, location)
+            base_company_info = self._extract_by_llm(soup, location, user_query)
             if base_company_info:
                 return CompanyInfo(
                     phone=base_company_info.phone or (phones[0] if phones else None),
@@ -208,7 +220,8 @@ class WebScraper(BaseCrawler):
                     description=base_company_info.description,
                     website=url,
                     linkedin=base_company_info.linkedin or (linkedin_urls[0] if linkedin_urls else None),
-                    size=base_company_info.size or None
+                    size=base_company_info.size or None,
+                    is_relevant=base_company_info.is_relevant or None
                 )
 
             return CompanyInfo(
@@ -270,7 +283,7 @@ class WebScraper(BaseCrawler):
             logger.error(f"Error extracting URLs from ranking site {url}: {e}")
             return RankingExtractionResult(company_urls=[])
 
-    def process_site(self, url: str, title: str, location: str) -> List[CompanyInfo]:
+    def process_site(self, url: str, title: str, location: str, user_query: str) -> List[CompanyInfo]:
         """
         Main method to process a site and return company information
 
@@ -289,7 +302,7 @@ class WebScraper(BaseCrawler):
         company_infos = []
 
         if analysis.site_type == SiteType.COMPANY:
-            company_info = self.extract_company_info(url, title)
+            company_info = self.extract_company_info(url, title, location, user_query)
             if company_info:
                 company_infos.append(company_info)
 
@@ -297,22 +310,102 @@ class WebScraper(BaseCrawler):
             ranking_result = self.extract_ranking_urls(url, title)
             logger.info(f"Found {len(ranking_result.company_urls)} company URLs in ranking site")
 
-            for company_url in ranking_result.company_urls:
-                try:
-                    html_content = self._get_html_content(company_url)
-                    if html_content:
-                        soup = BeautifulSoup(html_content, 'html.parser')
-                        company_title = soup.title.string if soup.title else company_url
-
-                        if company_info := self.extract_company_info(company_url, company_title, location=location):  # Pass location
-                            company_infos.append(company_info)
-
-                except Exception as e:
-                    logger.error(f"Error processing company URL {company_url}: {e}")
-                    continue
+            # Process company URLs in parallel
+            company_infos.extend(self._process_company_urls_threaded(ranking_result.company_urls, location, user_query))
 
         logger.info(f"Extracted {len(company_infos)} company records from {url}")
         return company_infos
+
+    def _process_single_company_url(self, company_url: str, location: str, user_query: str) -> Optional[CompanyInfo]:
+        """
+        Process a single company URL and extract company information
+
+        :param company_url: Company website URL
+        :param location: Location context
+        :return: CompanyInfo object or None if extraction failed
+        """
+        try:
+            html_content = self._get_html_content(company_url)
+            if html_content:
+                soup = BeautifulSoup(html_content, 'html.parser')
+                company_title = soup.title.string if soup.title else company_url
+                return self.extract_company_info(company_url, company_title, location=location, user_query=user_query)
+        except Exception as e:
+            logger.error(f"Error processing company URL {company_url}: {e}")
+        return None
+
+    def _process_company_urls_threaded(self, company_urls: List[str], location: str, user_query: str) -> List[CompanyInfo]:
+        """
+        Process multiple company URLs concurrently using threads
+
+        :param company_urls: List of company URLs to process
+        :param location: Location context
+        :return: List of extracted CompanyInfo objects
+        """
+        company_infos = []
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            # Submit all tasks
+            future_to_url = {
+                executor.submit(self._process_single_company_url, url, location, user_query): url
+                for url in company_urls
+            }
+
+            # Collect results as they complete
+            for future in as_completed(future_to_url):
+                url = future_to_url[future]
+                try:
+                    company_info = future.result()
+                    if company_info:
+                        company_infos.append(company_info)
+                except Exception as e:
+                    logger.error(f"Error processing URL {url} in thread: {e}")
+
+        logger.info(f"Processed {len(company_urls)} URLs, extracted {len(company_infos)} company records")
+        return company_infos
+
+    def process_sites_batch(self, sites_data: List[tuple], location: str, user_query: str) -> List[CompanyInfo]:
+        """
+        Process multiple sites concurrently using threads
+
+        :param sites_data: List of tuples containing (url, title) for each site
+        :param location: Location context
+        :return: List of all extracted CompanyInfo objects
+        """
+        all_company_infos = []
+
+        def process_single_site(site_data):
+            url, title = site_data
+            try:
+                return self.process_site(url, title, location, user_query)
+            except Exception as e:
+                logger.error(f"Error processing site {url}: {e}")
+                return []
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            # Submit all site processing tasks
+            future_to_site = {
+                executor.submit(process_single_site, site_data): site_data
+                for site_data in sites_data
+            }
+
+            # Collect results as they complete with progress tracking
+            completed = 0
+            total = len(future_to_site)
+
+            for future in as_completed(future_to_site):
+                completed += 1
+                site_data = future_to_site[future]
+                url, title = site_data
+                try:
+                    company_infos = future.result(timeout=300)  # 5 minute timeout per site
+                    all_company_infos.extend(company_infos)
+                    logger.info(f"[{completed}/{total}] Processed site {url}: extracted {len(company_infos)} companies")
+                except Exception as e:
+                    logger.error(f"[{completed}/{total}] Error processing site {url}: {e}")
+
+        logger.info(f"Batch processed {len(sites_data)} sites, total companies extracted: {len(all_company_infos)}")
+        return all_company_infos
 
 
 if __name__ == "__main__":

@@ -11,10 +11,12 @@ expand it into multiple search-ready queries that will help find relevant compan
 * Ensure the queries are concise and focused on specific aspects of the business.
 
 User query: {user_query}
+The location is: {location}
 
 # Best Practices
 * Try to include the location to the queries (for example: user asks about "roofing contractors in Texas" you could suggest queries which include various cities in Texas: "roofing contractors in Houston", "roofing contractors in Dallas", etc.)
 * The query should be up to 3-5 words long.
+* Try to add the location to the queries.
 """)
 
 
@@ -51,6 +53,7 @@ def get_company_info_extraction_prompt() -> PromptTemplate:
 You are an expert web scraper.
 Your task is to extract company information from the HTML content of a company website.
 
+The initial query was about: {user_query}
 The state of the company is {location}.
 
 HTML Content:
@@ -63,4 +66,5 @@ Extract/aggregate the following details if available:
 - Description (aggregate 2-3 sentences, up to 200 characters)
 - LinkedIn Profile URL (extract)
 - Company Size (extract or aggregate: small, medium, large, enterprise, unknown) (try to avoid "unknown", and set it based on the description, if possible)
+- Is relevant to {location}? (1 for yes, 0 for no)
 """)

@@ -30,7 +30,7 @@ class QueryGenerator(BaseQueryGenerator):
             **llm_parameters if llm_parameters else {}
         )
 
-    def generate(self, user_query: str, number_of_queries: int) -> List[str]:
+    def generate(self, user_query: str, number_of_queries: int, location: str) -> List[str]:
         """
         Generate expanded search queries based on the user query.
 
@@ -41,7 +41,8 @@ class QueryGenerator(BaseQueryGenerator):
         prompt = get_query_expansion_prompt()
         data = {
             "user_query": user_query,
-            "number_of_queries": number_of_queries
+            "number_of_queries": number_of_queries,
+            "location": location,
         }
 
         result = invoke_with_model(prompt, self.llm, _Queries, data)

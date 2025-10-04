@@ -18,14 +18,18 @@ logger = create_scoped_logger(__name__)
 def main():
     parser = argparse.ArgumentParser(description="Run the company scraping pipeline")
     parser.add_argument("query", help="Search query for companies (e.g., 'roofing contractors in Texas')")
-    parser.add_argument("--num-queries", type=int, default=5, help="Number of expanded queries to generate")
-    parser.add_argument("--max-results", type=int, default=10, help="Maximum search results per query")
-    parser.add_argument("--max-pages", type=int, default=1, help="Maximum pages to search")
-    parser.add_argument("--batch-size", type=int, default=25, help="Batch size for saving results")
+    parser.add_argument("--num-queries", type=int, default=12, help="Number of expanded queries to generate")
+    parser.add_argument("--max-results", type=int, default=70, help="Maximum search results per query")
+    parser.add_argument("--max-pages", type=int, default=2, help="Maximum pages to search")
+    parser.add_argument("--batch-size", type=int, default=50, help="Batch size for saving results")
     parser.add_argument("--output-dir", default="output", help="Output directory for results")
     parser.add_argument("--model", default="gpt-5-nano", help="LLM model to use")
     parser.add_argument("--continue-from", help="Continue from existing results file")
     parser.add_argument("--location", default="NOT PROVIDED", help="Location context for scraping")
+    parser.add_argument("--max-workers", type=int, default=5, help="Number of threads for concurrent processing")
+    parser.add_argument("--sites-per-batch", type=int, default=10, help="Number of sites to process in each threaded batch")
+    parser.add_argument("--scraper-workers", type=int, default=10, help="Number of threads for web scraper")
+    parser.add_argument("--request-delay", type=float, default=0.5, help="Delay between requests in seconds")
 
     args = parser.parse_args()
 
@@ -54,7 +58,9 @@ def main():
         api_key=config.OPENAI_API_KEY,
         model=args.model,
         temperature=1,
-        llm_parameters={"reasoning_effort": "low"}
+        llm_parameters={"reasoning_effort": "low"},
+        max_workers=args.scraper_workers,
+        request_delay=args.request_delay
     )
 
     pipeline = ScrapingPipeline(
@@ -63,6 +69,8 @@ def main():
         web_scraper=web_scraper,
         output_dir=args.output_dir,
         batch_size=args.batch_size,
+        max_workers=args.max_workers,
+        sites_per_batch=args.sites_per_batch
     )
 
     try:
