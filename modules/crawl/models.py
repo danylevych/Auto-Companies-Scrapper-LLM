@@ -1,4 +1,5 @@
-from typing import Optional, List
+from typing import Optional, List, Dict, Tuple
+
 from pydantic import BaseModel, Field
 from enum import Enum
 
@@ -9,28 +10,6 @@ class SiteType(str, Enum):
     UNKNOWN = "unknown"
 
 
-class CompanySize(str, Enum):
-    SMALL = "small"
-    MEDIUM = "medium"
-    LARGE = "large"
-    ENTERPRISE = "enterprise"
-    UNKNOWN = "unknown"
-
-
-class BaseCompanyInfo(BaseModel):
-    phone: Optional[str] = Field(None, description="Company phone number (extract)")
-    address: Optional[str] = Field(None, description="Company address (extract)")
-    company: Optional[str] = Field(None, description="Company name (extract or aggregate)")
-    description: Optional[str] = Field(None, description="Company description up to 200 characters (aggregate)")
-    linkedin: Optional[str] = Field(None, description="LinkedIn profile URL (extract)")
-    size: Optional[CompanySize] = Field(None, description="Company size (extract or aggregate)")
-    is_relevant: Optional[int] = Field(None, description="Is relevant to the location? (1 for yes, 0 for no)")
-
-
-class CompanyInfo(BaseCompanyInfo):
-    website: str = Field(..., description="Company website URL")
-
-
 class SiteAnalysis(BaseModel):
     site_type: SiteType = Field(..., description="Type of the website")
     confidence: float = Field(..., description="Confidence score for site type classification (0.0 to 1.0)")
@@ -38,3 +17,36 @@ class SiteAnalysis(BaseModel):
 
 class RankingExtractionResult(BaseModel):
     company_urls: List[str] = Field(default_factory=list, description="List of company URLs extracted from ranking site")
+
+
+def resolve_extract_fields(fields_arg: str, available_fields: List[str]) -> List[str]:
+    """
+    Resolve --fields argument to a list of field names.
+    Validates against the fields defined in the pipeline config.
+
+    Accepts: 'full' (all config fields), 'minimal' (first 4 fields),
+    or comma-separated list e.g. 'description,phone,address'.
+
+    :param fields_arg: User-provided value for --fields
+    :param available_fields: List of field names from config
+    :return: List of field names
+    :raises ValueError: If field name not in config
+    """
+    if not fields_arg or not fields_arg.strip() or fields_arg.strip().lower() == "full":
+        return list(available_fields)
+
+    value = fields_arg.strip().lower()
+
+    if value == "minimal":
+        # Take up to first 4 fields as "minimal" preset
+        return available_fields[:4] if len(available_fields) >= 4 else list(available_fields)
+
+    # Comma or space separated list
+    names = [s.strip() for s in value.replace(",", " ").split() if s.strip()]
+    invalid = [n for n in names if n not in available_fields]
+    if invalid:
+        raise ValueError(
+            f"Invalid field name(s): {invalid}. "
+            f"Available fields from config: {', '.join(available_fields)}."
+        )
+    return names

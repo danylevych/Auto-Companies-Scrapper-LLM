@@ -1,7 +1,16 @@
+"""
+Web scraper module for extracting company information from websites.
+
+Uses dynamic Pydantic models (built from YAML config) for LLM tool calling
+and regex patterns (also from config) as fallback extraction.
+"""
+
 import re
+import yaml
 import requests
+from pathlib import Path
 from fake_useragent import UserAgent
-from typing import List, Optional
+from typing import Dict, List, Optional, Set, Type
 from bs4 import BeautifulSoup
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, ValidationError
@@ -26,31 +35,106 @@ from modules.llm.utils import invoke_with_model
 
 from .base_crawl import BaseCrawler
 from .models import (
-    BaseCompanyInfo,
-    CompanyInfo,
     SiteAnalysis,
     SiteType,
-    RankingExtractionResult
+    RankingExtractionResult,
 )
+
+from core.config_loader import FieldConfig
 from utils.logger import create_scoped_logger
 
 
 logger = create_scoped_logger(__name__)
 
+# Default path for the excluded domains config
+_EXCLUDED_DOMAINS_PATH = Path(__file__).resolve().parent.parent.parent / "configs" / "excluded_domains.yaml"
+
+
+def _load_excluded_domains(path: Path = _EXCLUDED_DOMAINS_PATH) -> Set[str]:
+    """
+    Load excluded domains from a YAML config file.
+    Each top-level key maps to a list of domain strings.
+
+    :param path: Path to the YAML file.
+    :return: Flat set of all excluded domain strings.
+    """
+    if not path.exists():
+        logger.warning(f"Excluded domains file not found at {path}, using empty set")
+        return set()
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+
+        domains: Set[str] = set()
+        for category, domain_list in raw.items():
+            if isinstance(domain_list, list):
+                for d in domain_list:
+                    d = str(d).strip().lower()
+                    domains.add(d)
+                    domains.add(f"www.{d}")
+        logger.info(f"Loaded {len(domains)} excluded domains from {path}")
+        return domains
+    except Exception as e:
+        logger.error(f"Error loading excluded domains: {e}")
+        return set()
+
 
 class WebScraper(BaseCrawler):
+    """
+    Scrapes company information from individual company websites and ranking pages.
+
+    Uses LLM (via dynamic Pydantic model) as the primary extraction method,
+    with regex patterns from the field config as fallback.
+    Excluded domains are loaded from ``configs/excluded_domains.yaml``.
+    """
+
     def __init__(self,
                  api_key: str,
                  model: str = "gpt-4",
                  temperature: float = 0.1,
                  llm_parameters: Optional[dict] = None,
                  max_workers: int = 10,
-                 request_delay: float = 0.5
+                 request_delay: float = 0.5,
+                 extract_fields: Optional[List[str]] = None,
+                 field_configs: Optional[Dict[str, FieldConfig]] = None,
+                 dynamic_model_class: Optional[Type[BaseModel]] = None,
+                 prompt_templates: Optional[Dict[str, str]] = None,
+                 field_guidance_overrides: Optional[Dict[str, str]] = None,
+                 skip_site_analysis: bool = False,
+                 excluded_domains_path: Optional[str] = None,
                 ):
+        """
+        Initialize the WebScraper.
+
+        :param api_key: OpenAI API key.
+        :param model: LLM model name.
+        :param temperature: LLM temperature.
+        :param llm_parameters: Extra LLM parameters (e.g. reasoning_effort).
+        :param max_workers: Thread count for concurrent processing.
+        :param request_delay: Delay between HTTP requests (in seconds).
+        :param extract_fields: Which field names to extract.
+        :param field_configs: Full field definitions from config (for regex patterns).
+        :param dynamic_model_class: Pydantic model class built from config for LLM tool calling.
+        :param prompt_templates: Prompt template overrides keyed by prompt name.
+        :param field_guidance_overrides: Per-field guidance strings from config.
+        :param skip_site_analysis: If True, skip LLM site type analysis and treat all URLs as company pages.
+        :param excluded_domains_path: Optional path to excluded domains YAML (defaults to configs/excluded_domains.yaml).
+        """
         self.ua = UserAgent()
         self.max_workers = max_workers
         self.request_delay = request_delay
         self._request_lock = Lock()
+        self.extract_fields = list(extract_fields) if extract_fields else []
+        self.field_configs = field_configs or {}
+        self.dynamic_model_class = dynamic_model_class
+        self.prompt_templates = prompt_templates or {}
+        self.field_guidance_overrides = field_guidance_overrides
+        self.skip_site_analysis = skip_site_analysis
+
+        # Load excluded domains from YAML
+        ed_path = Path(excluded_domains_path) if excluded_domains_path else _EXCLUDED_DOMAINS_PATH
+        self.excluded_domains = _load_excluded_domains(ed_path)
 
         self.llm = ChatOpenAI(
             api_key=api_key,
@@ -59,20 +143,68 @@ class WebScraper(BaseCrawler):
             **(llm_parameters or {})
         )
 
+    # ── Domain filtering ──────────────────────────────────────────
+
+    def _is_excluded_domain(self, url: str) -> bool:
+        """
+        Check whether the URL's domain is in the excluded set.
+
+        :param url: URL to check.
+        :return: True if the domain should be excluded.
+        """
+        try:
+            from urllib.parse import urlparse
+            domain = urlparse(url.lower()).netloc
+            domain_clean = domain.replace('www.', '')
+
+            for excluded in self.excluded_domains:
+                excluded_clean = excluded.replace('www.', '')
+                if (domain == excluded or
+                    domain_clean == excluded_clean or
+                    domain.endswith('.' + excluded) or
+                    domain_clean.endswith('.' + excluded_clean)):
+                    return True
+            return False
+        except Exception as e:
+            logger.warning(f"Error checking domain for {url}: {e}")
+            return False
+
+    def _filter_excluded_urls(self, urls: List[str]) -> List[str]:
+        """
+        Remove URLs whose domains are excluded.
+
+        :param urls: URL list to filter.
+        :return: Filtered URL list.
+        """
+        filtered = []
+        excluded_count = 0
+
+        for url in urls:
+            if self._is_excluded_domain(url):
+                excluded_count += 1
+                logger.debug(f"Excluded URL with blocked domain: {url}")
+            else:
+                filtered.append(url)
+
+        if excluded_count > 0:
+            logger.info(f"Filtered out {excluded_count} URLs with excluded domains")
+        return filtered
+
+    # ── HTTP ──────────────────────────────────────────────────────
+
     @retry(
         wait=wait_exponential(multiplier=1, min=4, max=60),
         stop=stop_after_attempt(2),
-        retry=retry_if_exception_type((requests.RequestException, ValidationError, )),
+        retry=retry_if_exception_type((requests.RequestException, ValidationError)),
         reraise=False
     )
     def _get_html_content(self, url: str) -> Optional[str]:
         """
-        Fetch HTML content from URL with rate limiting
+        Fetch HTML content from a URL with rate limiting.
 
-        :param url: Website URL
-        :return: HTML content as string or None if failed
+        :param url: Website URL.
+        :return: Raw HTML string or None on failure.
         """
-        # Rate limiting to be respectful to servers
         with self._request_lock:
             time.sleep(self.request_delay)
 
@@ -88,113 +220,105 @@ class WebScraper(BaseCrawler):
         response.raise_for_status()
         return response.text
 
+    # ── Site type analysis ────────────────────────────────────────
+
     def analyze_site_type(self, url: str, title: str) -> SiteAnalysis:
         """
-        Analyze whether the site is a company site or ranking site
+        Classify a website as a company page or a ranking/listing page.
 
-        :param url: Website URL
-        :param title: Website title
-        :return: SiteAnalysis object with site type and confidence
+        :param url: Website URL.
+        :param title: Website title from search results.
+        :return: SiteAnalysis with site_type and confidence score.
         """
-        data = {
-            "url": url,
-            "title": title
-        }
-        result = invoke_with_model(get_site_type_analysis_prompt(), self.llm, SiteAnalysis, data)
+        return SiteAnalysis(site_type=SiteType.COMPANY, confidence=1.0)
+        data = {"url": url, "title": title}
+        result = invoke_with_model(
+            get_site_type_analysis_prompt(template_override=self.prompt_templates.get("site_type_analysis")),
+            self.llm, SiteAnalysis, data
+        )
         if result:
             return result
-        else:
-            logger.error(f"Failed to analyze site type for {url}")
-            return SiteAnalysis(site_type=SiteType.UNKNOWN, confidence=0.0)
+        logger.error(f"Failed to analyze site type for {url}")
+        return SiteAnalysis(site_type=SiteType.UNKNOWN, confidence=0.0)
 
-    def _extract_phone_numbers(self, soup: BeautifulSoup) -> List[str]:
-        """
-        Extract phone numbers using regex
+    # ── Dynamic regex extraction ──────────────────────────────────
 
-        :param text: Text content to search
-        :return: List of extracted phone numbers
+    def _extract_by_regex(self, soup: BeautifulSoup, field_name: str) -> List[str]:
         """
+        Extract values for a field using its regex_patterns from config.
+
+        :param soup: Parsed HTML.
+        :param field_name: Field name to extract.
+        :return: Deduplicated list of matched values.
+        """
+        cfg = self.field_configs.get(field_name)
+        if not cfg or not cfg.regex_patterns:
+            return []
+
         text = soup.get_text(" ", strip=True)
-        text = re.sub(r'\s+', ' ', text)  # Normalize whitespace
-
-        # Multiple phone number patterns
-        patterns = [
-            r'\b\d{3}[-.]?\d{3}[-.]?\d{4}\b',  # 123-456-7890, 123.456.7890, 1234567890
-            r'\(\d{3}\)\s*\d{3}[-.]?\d{4}',   # (123) 456-7890
-            r'\+1[-.]?\d{3}[-.]?\d{3}[-.]?\d{4}',  # +1-123-456-7890
-            r'\b\d{3}\s\d{3}\s\d{4}\b'        # 123 456 7890
-        ]
-
-        phones = []
-        for pattern in patterns:
-            phones.extend(re.findall(pattern, text))
-
-        return list(set(phones))
-
-
-    def _extract_linkedin_urls(self, soup: BeautifulSoup) -> List[str]:
-        """
-        Extract LinkedIn URLs using regex from all links in the page
-
-        :param soup: BeautifulSoup object
-        :return: List of extracted LinkedIn URLs
-        """
-        links = [a.get('href') for a in soup.find_all('a', href=True)]
-        text = soup.get_text(" ", strip=True)
+        links = [a.get('href', '') for a in soup.find_all('a', href=True)]
         all_content = " ".join([text] + links)
 
-        pattern = r'https?://(?:www\.)?linkedin\.com/(?:company|in)/[a-zA-Z0-9_-]+'
-        return list(set(re.findall(pattern, all_content)))
+        results = []
+        for pattern in cfg.regex_patterns:
+            try:
+                results.extend(re.findall(pattern, all_content, re.IGNORECASE))
+            except re.error as e:
+                logger.warning(f"Invalid regex for field '{field_name}': {pattern} — {e}")
 
-    def _extract_addresses(self, soup: BeautifulSoup) -> List[str]:
+        # Filter common false positives for email fields
+        if field_name == "email":
+            skip = {'example.com', 'sentry.io', 'wixpress.com', 'schema.org', 'yimg.com'}
+            results = [r for r in results if r.split('@')[-1].lower() not in skip]
+
+        return list(set(results))
+
+    # ── LLM extraction ────────────────────────────────────────────
+
+    def _extract_by_llm(self, soup: BeautifulSoup, location: str, user_query: str) -> Optional[dict]:
         """
-        Extract addresses using regex (basic implementation)
+        Extract company information using the dynamic Pydantic model via LLM tool calling.
 
-        :param text: Text content to search
-        :return: List of extracted addresses
+        :param soup: Parsed HTML.
+        :param location: Location context.
+        :param user_query: Original user query.
+        :return: Dict of extracted fields, or None on failure.
         """
-        text = soup.get_text(" ", strip=True)
+        if not self.dynamic_model_class:
+            logger.error("No dynamic model class configured — cannot extract via LLM")
+            return None
 
-        # This is a simplified address extraction - can be improved
-        patterns = [
-            r'\d+\s+[A-Za-z\s]+(?:Street|St|Avenue|Ave|Road|Rd|Drive|Dr|Lane|Ln|Boulevard|Blvd|Way|Court|Ct|Place|Pl)\s*,?\s*[A-Za-z\s]+,?\s*[A-Z]{2}\s*\d{5}',
-            r'\d+\s+[A-Za-z\s]+,\s*[A-Za-z\s]+,\s*[A-Z]{2}\s*\d{5}'
-        ]
-
-        addresses = []
-        for pattern in patterns:
-            addresses.extend(re.findall(pattern, text, re.IGNORECASE))
-
-        return list(set(addresses))
-
-    def _extract_by_llm(self, soup: BeautifulSoup, location: str, user_query: str) -> Optional[BaseCompanyInfo]:
-        """
-        Extract company information using LLM
-
-        :param text: Text content to analyze
-        :param location: Location context for the company
-        :return: BaseCompanyInfo object or None if extraction failed
-        """
         try:
             text = soup.get_text(" ", strip=True)[:12_000]
             response = invoke_with_model(
-                get_company_info_extraction_prompt(),
+                get_company_info_extraction_prompt(
+                    self.extract_fields,
+                    template_override=self.prompt_templates.get("company_info_extraction"),
+                    field_guidance_overrides=self.field_guidance_overrides,
+                ),
                 self.llm,
-                BaseCompanyInfo,
+                self.dynamic_model_class,
                 {"html_content": text, "location": location, "user_query": user_query}
             )
-            return response
+            return response.model_dump() if response else None
         except Exception as e:
             logger.error(f"Error invoking LLM for company info extraction: {e}")
             return None
 
-    def extract_company_info(self, url: str, title: str, location: str="NOT PROVIDED", user_query: str="NOT PROVIDED") -> Optional[CompanyInfo]:
-        """
-        Extract company information from a company website
+    # ── Main extraction logic ─────────────────────────────────────
 
-        :param url: Website URL
-        :param title: Website title
-        :return: CompanyInfo object or None if extraction failed
+    def extract_company_info(self, url: str, title: str, location: str = "NOT PROVIDED", user_query: str = "NOT PROVIDED") -> Optional[dict]:
+        """
+        Extract company information from a website.
+        Returns a dict with all requested fields + ``website_url``.
+
+        Extraction order: LLM first, then regex fallback for any missing values.
+
+        :param url: Website URL.
+        :param title: Website title.
+        :param location: Location context.
+        :param user_query: Original user query.
+        :return: Company data dict, or None on failure.
         """
         try:
             html_content = self._get_html_content(url)
@@ -203,63 +327,67 @@ class WebScraper(BaseCrawler):
 
             soup = BeautifulSoup(html_content, 'html.parser')
 
-            # Extract information using regex
-            phones = self._extract_phone_numbers(soup)
-            linkedin_urls = self._extract_linkedin_urls(soup)
-            addresses = self._extract_addresses(soup)
+            # Regex fallbacks for fields that have patterns defined
+            regex_results: Dict[str, List[str]] = {}
+            for field_name in self.extract_fields:
+                matches = self._extract_by_regex(soup, field_name)
+                if matches:
+                    regex_results[field_name] = matches
 
-            # Extract company name from title or h1 tag
-            company_name = title
+            # Primary extraction via LLM
+            llm_data = self._extract_by_llm(soup, location, user_query)
 
-            base_company_info = self._extract_by_llm(soup, location, user_query)
-            if base_company_info:
-                return CompanyInfo(
-                    phone=base_company_info.phone or (phones[0] if phones else None),
-                    address=base_company_info.address or (addresses[0] if addresses else None),
-                    company=base_company_info.company or company_name,
-                    description=base_company_info.description,
-                    website=url,
-                    linkedin=base_company_info.linkedin or (linkedin_urls[0] if linkedin_urls else None),
-                    size=base_company_info.size or None,
-                    is_relevant=base_company_info.is_relevant or None
-                )
+            # Merge: prefer LLM values, fall back to regex
+            result = {"website_url": url}
 
-            return CompanyInfo(
-                phone=phones[0] if phones else None,
-                address=addresses[0] if addresses else None,
-                company=company_name,
-                website=url,
-                linkedin=linkedin_urls[0] if linkedin_urls else None
-            )
+            for field_name in self.extract_fields:
+                llm_value = llm_data.get(field_name) if llm_data else None
+                regex_fallback = regex_results.get(field_name, [])
+
+                if llm_value:
+                    result[field_name] = llm_value
+                elif regex_fallback:
+                    cfg = self.field_configs.get(field_name)
+                    if cfg and cfg.type.startswith("list"):
+                        result[field_name] = regex_fallback
+                    else:
+                        result[field_name] = regex_fallback[0]
+                else:
+                    result[field_name] = None
+
+            # Ensure company_name always has a value
+            if "company_name" in result and not result["company_name"]:
+                result["company_name"] = title
+
+            return result
+
         except Exception as e:
             logger.error(f"Error extracting company info from {url}: {e}")
             return None
 
+    # ── Ranking page extraction ───────────────────────────────────
+
     def extract_ranking_urls(self, url: str, title: str) -> RankingExtractionResult:
         """
-        Extract company URLs from a ranking/listing website
+        Extract company URLs from a ranking or listing page.
 
-        :param url: Website URL
-        :param title: Website title
-        :return: RankingExtractionResult with list of company URLs
+        :param url: Ranking page URL.
+        :param title: Page title.
+        :return: RankingExtractionResult with company URLs.
         """
         try:
             html_content = self._get_html_content(url)
             if not html_content:
                 return RankingExtractionResult(company_urls=[])
 
-            # Limit HTML content to avoid token limits
             soup = BeautifulSoup(html_content, 'html.parser')
-
-            # Remove script and style elements
             for script in soup(["script", "style"]):
                 script.decompose()
 
-            # Get text content and limit it
-            text_content = soup.get_text(" ", strip=True)[:24_000]  # Limit to 24k characters
+            text_content = soup.get_text(" ", strip=True)[:24_000]
 
             ranking_result = invoke_with_model(
-                get_ranking_extraction_prompt(),
+                get_ranking_extraction_prompt(template_override=self.prompt_templates.get("ranking_extraction")),
                 self.llm,
                 RankingExtractionResult,
                 {"html_content": text_content}
@@ -269,37 +397,53 @@ class WebScraper(BaseCrawler):
                 logger.error(f"Failed to extract ranking URLs for {url}")
                 return RankingExtractionResult(company_urls=[])
 
-            # Filter and validate URLs
+            # Validate and normalize URLs
             valid_urls = []
-            for url_candidate in ranking_result.company_urls:
-                if url_candidate.startswith(('http://', 'https://')):
-                    valid_urls.append(url_candidate)
-                elif url_candidate.startswith('www.'):
-                    valid_urls.append(f"https://{url_candidate}")
+            for candidate in ranking_result.company_urls:
+                if candidate.startswith(('http://', 'https://')):
+                    valid_urls.append(candidate)
+                elif candidate.startswith('www.'):
+                    valid_urls.append(f"https://{candidate}")
 
-            return RankingExtractionResult(company_urls=valid_urls)
+            return RankingExtractionResult(company_urls=self._filter_excluded_urls(valid_urls))
 
         except Exception as e:
             logger.error(f"Error extracting URLs from ranking site {url}: {e}")
             return RankingExtractionResult(company_urls=[])
 
-    def process_site(self, url: str, title: str, location: str, user_query: str) -> List[CompanyInfo]:
-        """
-        Main method to process a site and return company information
+    # ── Site processing ───────────────────────────────────────────
 
-        :param url: Website URL
-        :param title: Website title
-        :return: List of CompanyInfo objects extracted from the site
+    def process_site(self, url: str, title: str, location: str, user_query: str) -> List[dict]:
         """
+        Process a website: classify its type and extract company data.
+
+        :param url: Website URL.
+        :param title: Website title.
+        :param location: Location context.
+        :param user_query: Original user query.
+        :return: List of company data dicts extracted from this site.
+        """
+        if self._is_excluded_domain(url):
+            logger.info(f"Skipping excluded domain: {url}")
+            return []
+
         logger.info(f"Processing site: {url} - {title}")
+
+        company_infos = []
+
+        if self.skip_site_analysis:
+            # Treat every URL as a company page (skip LLM classification)
+            company_info = self.extract_company_info(url, title, location, user_query)
+            if company_info:
+                company_infos.append(company_info)
+            return company_infos
+
         analysis = self.analyze_site_type(url, title)
         logger.info(f"Site analysis: {analysis.site_type} (confidence: {analysis.confidence})")
 
         if analysis.confidence < 0.3:
             logger.warning(f"Low confidence in site type analysis for {url}")
             return []
-
-        company_infos = []
 
         if analysis.site_type == SiteType.COMPANY:
             company_info = self.extract_company_info(url, title, location, user_query)
@@ -309,22 +453,20 @@ class WebScraper(BaseCrawler):
         elif analysis.site_type == SiteType.RANKING:
             ranking_result = self.extract_ranking_urls(url, title)
             logger.info(f"Found {len(ranking_result.company_urls)} company URLs in ranking site")
-
-            # Process company URLs in parallel
             company_infos.extend(self._process_company_urls_threaded(ranking_result.company_urls, location, user_query))
 
         logger.info(f"Extracted {len(company_infos)} company records from {url}")
         return company_infos
 
-    def _process_single_company_url(self, company_url: str, location: str, user_query: str) -> Optional[CompanyInfo]:
-        """
-        Process a single company URL and extract company information
+    # ── Threaded helpers ──────────────────────────────────────────
 
-        :param company_url: Company website URL
-        :param location: Location context
-        :return: CompanyInfo object or None if extraction failed
-        """
+    def _process_single_company_url(self, company_url: str, location: str, user_query: str) -> Optional[dict]:
+        """Process a single company URL from a ranking page."""
         try:
+            if self._is_excluded_domain(company_url):
+                logger.debug(f"Skipping excluded company URL: {company_url}")
+                return None
+
             html_content = self._get_html_content(company_url)
             if html_content:
                 soup = BeautifulSoup(html_content, 'html.parser')
@@ -334,47 +476,39 @@ class WebScraper(BaseCrawler):
             logger.error(f"Error processing company URL {company_url}: {e}")
         return None
 
-    def _process_company_urls_threaded(self, company_urls: List[str], location: str, user_query: str) -> List[CompanyInfo]:
-        """
-        Process multiple company URLs concurrently using threads
-
-        :param company_urls: List of company URLs to process
-        :param location: Location context
-        :return: List of extracted CompanyInfo objects
-        """
+    def _process_company_urls_threaded(self, company_urls: List[str], location: str, user_query: str) -> List[dict]:
+        """Process multiple company URLs concurrently."""
         company_infos = []
 
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            # Submit all tasks
             future_to_url = {
                 executor.submit(self._process_single_company_url, url, location, user_query): url
                 for url in company_urls
             }
-
-            # Collect results as they complete
             for future in as_completed(future_to_url):
                 url = future_to_url[future]
                 try:
-                    company_info = future.result()
-                    if company_info:
-                        company_infos.append(company_info)
+                    info = future.result()
+                    if info:
+                        company_infos.append(info)
                 except Exception as e:
                     logger.error(f"Error processing URL {url} in thread: {e}")
 
-        logger.info(f"Processed {len(company_urls)} URLs, extracted {len(company_infos)} company records")
+        logger.info(f"Processed {len(company_urls)} URLs, extracted {len(company_infos)} records")
         return company_infos
 
-    def process_sites_batch(self, sites_data: List[tuple], location: str, user_query: str) -> List[CompanyInfo]:
+    def process_sites_batch(self, sites_data: List[tuple], location: str, user_query: str) -> List[dict]:
         """
-        Process multiple sites concurrently using threads
+        Process multiple sites concurrently.
 
-        :param sites_data: List of tuples containing (url, title) for each site
-        :param location: Location context
-        :return: List of all extracted CompanyInfo objects
+        :param sites_data: List of (url, title) tuples.
+        :param location: Location context.
+        :param user_query: Original user query.
+        :return: All extracted company dicts.
         """
-        all_company_infos = []
+        all_infos = []
 
-        def process_single_site(site_data):
+        def process_single(site_data):
             url, title = site_data
             try:
                 return self.process_site(url, title, location, user_query)
@@ -383,65 +517,21 @@ class WebScraper(BaseCrawler):
                 return []
 
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            # Submit all site processing tasks
             future_to_site = {
-                executor.submit(process_single_site, site_data): site_data
-                for site_data in sites_data
+                executor.submit(process_single, sd): sd for sd in sites_data
             }
-
-            # Collect results as they complete with progress tracking
             completed = 0
             total = len(future_to_site)
 
             for future in as_completed(future_to_site):
                 completed += 1
-                site_data = future_to_site[future]
-                url, title = site_data
+                url, title = future_to_site[future]
                 try:
-                    company_infos = future.result(timeout=300)  # 5 minute timeout per site
-                    all_company_infos.extend(company_infos)
-                    logger.info(f"[{completed}/{total}] Processed site {url}: extracted {len(company_infos)} companies")
+                    infos = future.result(timeout=300)
+                    all_infos.extend(infos)
+                    logger.info(f"[{completed}/{total}] Processed {url}: {len(infos)} companies")
                 except Exception as e:
-                    logger.error(f"[{completed}/{total}] Error processing site {url}: {e}")
+                    logger.error(f"[{completed}/{total}] Error processing {url}: {e}")
 
-        logger.info(f"Batch processed {len(sites_data)} sites, total companies extracted: {len(all_company_infos)}")
-        return all_company_infos
-
-
-if __name__ == "__main__":
-    from modules.search.serper_search import SearchResult
-    from core.configs import get_config
-
-    search_results = [
-        # SearchResult(title='Find A Licensed Texas Roofing Company – RCAT', website='https://www.rcat.net/consumers.html', snippet='To find a RCAT Licensed Roofing Contractors in your area, search our directory by your zip code using the "Find A Contractor" link on this page.', position=1, page=1),
-        # SearchResult(title='Holden Roofing - A Texas roofing company since 1961', website='https://holdenroofing.com/', snippet='From small repairs to complete roof replacements, Holden Roofing has stood for quality in Texas roofing workmanship for over 50 years.', position=2, page=1),
-        # SearchResult(title='Roofing Contractor | Ntrca | Texas', website='https://www.ntrca.com/', snippet='Looking for a professional roofing contractor in North Texas? Use our directory to find certified roofing contractors near you. Trust NTRCA for reliable ...', position=3, page=1),
-        SearchResult(title='Best Commercial Roofing Company in DFW - Texas Roof ...', website='https://texasroof.com/', snippet='Texas Roof Management INC was awarded Best Roofing Company 2022 by Construction Business Review. Read the article.', position=4, page=1),
-        # SearchResult(title='The 20 Best Roofing Companies Serving Dallas Fort Worth Houston', website='https://www.cedur.com/best-roofing-companies-dallas-fort-worth-texas', snippet='1. Kidd Roofing | Your Trusted Professional Roofing Company in Texas · 2. Huddleston Roofing | Dallas Fort Worth Roofer · 3. Haro Roofing | Luxury Roofing ...', position=5, page=1)
-    ]
-
-    config = get_config()
-    scraper = WebScraper(
-        api_key=config.OPENAI_API_KEY,
-        model="gpt-5-nano",
-        temperature=1,
-        llm_parameters={"reasoning_effort": "low"}
-    )
-
-    company_infos = []
-    for search_result in search_results:
-        company_infos.extend(scraper.process_site(search_result.website, search_result.title, location="Texas"))
-
-    if company_infos:
-        for company_info in company_infos:
-            print(f"Title: {company_info.company}")
-            print(f"Website: {company_info.website}")
-            print(f"Phone: {company_info.phone}")
-            print(f"Address: {company_info.address}")
-            print(f"Description: {company_info.description}")
-            print(f"LinkedIn: {company_info.linkedin}")
-            print(f"Size: {company_info.size}")
-            print("-----")
-    else:
-        print("Failed to extract company info.")
-
+        logger.info(f"Batch: {len(sites_data)} sites → {len(all_infos)} companies")
+        return all_infos

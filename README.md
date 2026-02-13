@@ -1,187 +1,147 @@
-# Au## Функціональність
+# Auto-Scrapper-LLM (f.k.a. AI Companies Scraper)
 
-1. **Генерація запитів** - використовує LLM для розширення користувацького запиту в множину пошукових запитів
-2. **Пошук** - знаходить релевантні веб-сайти через Serper API (Google Search)
-3. **Аналіз сайтів** - визначає чи це сайт компанії чи рейтинговий сайт
-4. **Скрапінг** - витягує контактну інформацію компаній
-5. **Багатопотоковість** - паралельна обробка сайтів для підвищення швидкодії
-6. **Дедуплікація** - видаляє дублікати за hash компанії
-7. **Збереження** - періодично зберігає результати в JSON файли
-8. **MongoDB** - опціонально зберігає дані в MongoDB для кращого управлінняer
+> 🚀 **Turn search queries into structured company data using LLMs.**
 
-Автоматизований скрапер для збору інформації про компанії з пошукових результатів.
+*An autonomous, highly-configurable web scraping pipeline that discovers companies, analyzes their websites, and extracts structured information (B2B leads, contact details, revenue, etc.) using OpenAI models.*
 
-## Функціональність
+---
 
-1. **Генерація запитів** - використовує LLM для розширення користувацького запиту в множину пошукових запитів
-2. **Пошук** - знаходить релевантні веб-сайти через Serper API (Google Search)
-3. **Аналіз сайтів** - визначає чи це сайт компанії чи рейтинговий сайт
-4. **Скрапінг** - витягує контактну інформацію компаній
-5. **Дедуплікація** - видаляє дублікати за hash компанії
-6. **Збереження** - періодично зберігає результати в JSON файли
-7. **MongoDB** - опціонально зберігає дані в MongoDB для кращого управління
+## 🌟 Why this project?
 
-## Структура результату
+Finding structured B2B data is hard. Most scrapers break when layouts change or require writing custom parsers for every site. **Auto-Scrapper-LLM** solves this by using LLMs as the "universal parser":
 
-Кожна компанія містить:
-- `company` - назва компанії
-- `website` - веб-сайт
-- `phone` - телефон
-- `address` - адреса
-- `linkedin` - LinkedIn профіль
+1.  **Smart Discovery**: Expands vague queries (e.g. "roofers in Texas") into dozens of precise search terms covering every city/region.
+2.  **Universal Extraction**: Uses a dynamic schema (defined in YAML) to extract *any* field you want—revenue, tech stack, contact info—without writing a single line of code.
+3.  **Intelligent Filtering**: Automatically distinguishes between company websites and directories/ranking pages, following links to find the actual business.
+4.  **Production Ready**: Handles rate limiting, retries, concurrent threading, and excluded domains out of the box.
 
-## Встановлення
+---
 
-### Локальне встановлення
+![Pipeline Overview](assets/pipeline.png)
+
+## ⚡ Features
+
+- **Query Expansion**: Generates diverse, location-aware search queries from a single user prompt.
+- **Dynamic Field Extraction**: Add new fields (e.g., `funding_round`, `proprietary_tech`) just by editing `configs/default.yaml`.
+- **Hybrid Extraction**: Combines the precision of Regex with the understanding of LLMs.
+- **Anti-Blocking**: Built-in user-agent rotation and rate limiting.
+- **Smart Classification**: Detects "Listicle" / "Ranking" pages and crawls them to find the real company URLs.
+- **Fully Configurable**: All prompts, models, and logic are defined in YAML.
+
+## 🚀 Quick Start
+
+### 1. Install dependencies
 
 ```bash
-# Встановити залежності
 pip install -r requirements.txt
+```
 
-# Створити .env файл з API ключами
+### 2. Set up environment variables
+
+```bash
 cp .env.example .env
-# Додати ваші API ключі до .env
+# Edit .env and add your API keys:
+#   OPENAI_API_KEY=sk-...
+#   SERPER_API_KEY=...
 ```
 
-### Docker встановлення (рекомендовано)
+### 3. Run the pipeline
 
 ```bash
-# Ініціалізація (створює .env, збирає образ, запускає сервіси)
-make init
+# Search-based scraping (Discover & Extract)
+python main.py "roofing contractors in Texas" --location "Texas, USA"
 
-# Або ручна установка:
-cp .env.example .env
-# Відредагувати .env з вашими API ключами
-docker-compose up -d
+# URL-based scraping (Extract only)
+python main.py --urls https://example-company.com https://another-company.com
+
+# Custom configuration (Extract specific fields)
+python main.py "AI startups in San Francisco" --config configs/custom.yaml
 ```
 
-## Налаштування
+---
 
-Створіть `.env` файл з наступними змінними:
+## 🛠 Configuration
 
+All pipeline behavior is controlled through YAML config files.
+
+### Pipeline Config (`configs/default.yaml`)
+
+| Section | Purpose |
+|---------|---------|
+| `models` | LLM model name, temperature, and parameters for each stage |
+| `prompts` | Full prompt templates with `{placeholder}` variables |
+| `extract_fields` | Dynamic field definitions (type, description, guidance, regex) |
+| `skip_site_analysis` | Skip company/ranking classification (treats all URLs as companies) |
+
+### Excluded Domains (`configs/excluded_domains.yaml`)
+
+Domains to skip during scraping (social media, job boards, aggregators, etc.), organized by category. Edit freely — changes take effect immediately.
+
+### Adding a Custom Field
+
+To add a new field (e.g. `revenue`), simply add it to `configs/default.yaml`:
+
+```yaml
+extract_fields:
+  revenue:
+    type: "str"
+    description: "Annual revenue"
+    guidance: '- "revenue": Extract annual revenue if mentioned on the page.'
 ```
-OPENAI_API_KEY=your_openai_api_key
-SERPER_API_KEY=your_serper_api_key
-```
 
-## Використання
+No code changes needed — the pipeline dynamically generates the Pydantic model, LLM tool schema, and output format.
 
-### Docker (рекомендовано)
+---
+
+## 📚 CLI Reference
 
 ```bash
-# Базове скрапування
-make scrape
-
-# Кастомний запит
-make scrape-custom QUERY="plumbing contractors Dallas" LOCATION="Dallas, TX" QUERIES=10 RESULTS=20
-
-# Показати статистику MongoDB
-make stats
-
-# Експорт даних
-make export
-make export-location LOCATION="Texas"
-
-# Показати локації і запити
-make locations
-make queries
-
-# MongoDB веб-інтерфейс
-make mongo-ui
-
-# Логи
-make logs
-make logs-app
-make logs-db
-
-# Оболонка контейнера
-make shell
+python main.py [query] [options]
 ```
 
-### Локально
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `query` | — | Search query (not needed with `--urls`) |
+| `--config` | `configs/default.yaml` | Path to pipeline YAML config |
+| `--model` | from config | Override LLM model (takes priority over config) |
+| `--location` | `NOT PROVIDED` | Location context for extraction |
+| `--fields` | `full` | Fields to extract: `full`, `minimal`, or comma-separated |
+| `--urls` | — | URLs to scrape directly (skips search) |
+| `--urls-file` | — | File with URLs (JSON array or one per line) |
+| `--num-queries` | `12` | Number of expanded search queries |
+| `--max-results` | `70` | Max search results per query |
+| `--output-dir` | `output` | Output directory |
+| `--max-workers` | `5` | Pipeline thread count |
 
-```bash
-# Базове використання
-python run_pipeline.py "roofing contractors in Texas"
-
-# З MongoDB
-python run_pipeline.py "roofing contractors in Texas" --enable-mongodb
-
-# З додатковими параметрами
-python run_pipeline.py "roofing contractors in Texas" \
-    --num-queries 10 \
-    --max-results 15 \
-    --max-pages 2 \
-    --batch-size 50 \
-    --max-workers 5 \
-    --sites-per-batch 10 \
-    --scraper-workers 10 \
-    --request-delay 0.5 \
-    --enable-mongodb
-
-# Продовжити з існуючих результатів
-python run_pipeline.py "roofing contractors in Texas" \
-    --continue-from output/companies_final_20240101_120000.json \
-    --enable-mongodb
-```
-
-## Параметри
-
-- `--num-queries` - кількість згенерованих пошукових запитів (за замовчуванням: 5)
-- `--max-results` - максимальна кількість результатів на запит (за замовчуванням: 10)
-- `--max-pages` - максимальна кількість сторінок для пошуку (за замовчуванням: 1)
-- `--batch-size` - розмір батча для збереження (за замовчуванням: 25)
-- `--output-dir` - директорія для збереження результатів (за замовчуванням: output)
-- `--model` - LLM модель для використання (за замовчуванням: gpt-5-nano)
-- `--continue-from` - продовжити з існуючого файлу результатів
-- `--max-workers` - кількість потоків для обробки пайплайну (за замовчуванням: 5)
-- `--sites-per-batch` - кількість сайтів у кожному багатопотоковому батчі (за замовчуванням: 10)
-- `--scraper-workers` - кількість потоків для веб-скрапера (за замовчуванням: 10)
-- `--request-delay` - затримка між запитами в секундах (за замовчуванням: 0.5)
-
-## Результати
-
-Пайплайн зберігає:
-
-1. **Батч файли** - `companies_batch_XXX_timestamp.json` - проміжні результати
-2. **Фінальний файл** - `companies_final_timestamp.json` - всі результати
-3. **Статистика** - `pipeline_stats_timestamp.json` - статистика по запуску
-
-## Архітектура
+## 📂 Project Structure
 
 ```
-core/
-├── configs.py          # Конфігурація
-└── pipeline.py         # Основний пайплайн
-
-modules/
-├── query_generator/    # Генерація пошукових запитів
-├── search/            # Пошукові движки
-├── crawl/             # Веб-скрапінг
-└── llm/               # LLM утиліти
-
-utils/
-└── logger.py          # Логування
+auto-scrapper/
+├── assets/                     # Static assets (diagrams, images)
+├── configs/
+│   ├── default.yaml            # Main pipeline configuration
+│   └── excluded_domains.yaml   # Domains to skip
+├── core/
+│   ├── config_loader.py        # YAML config loading & dynamic model builder
+│   └── pipeline.py             # Main scraping pipeline orchestrator
+├── modules/
+│   ├── crawl/                  # Scraping & Extraction logic
+│   ├── llm/                    # Prompt management
+│   ├── query_generator/        # Search query expansion
+│   └── search/                 # Search API integration
+├── main.py                     # CLI entry point
+├── requirements.txt
+└── LICENSE
 ```
 
-## Особливості
+## Output
 
-- **Progress bars** - відображення прогресу з tqdm
-- **Багатопотоковість** - паралельна обробка сайтів та URL для підвищення швидкодії
-- **Rate limiting** - контроль швидкості запитів для поваги до серверів
-- **Retry механізм** - автоматичні повторні спроби при помилках
-- **Дедуплікація** - потокобезпечне видалення дублікатів за hash
-- **Батчове збереження** - періодичне збереження результатів
-- **Resume функціональність** - можливість продовжити з існуючих результатів
+Results are saved to the `output/` directory as JSON:
 
-## Багатопотоковість
+- `companies_final_<timestamp>.json` — all extracted companies
+- `companies_batch_<NNN>_<timestamp>.json` — incremental batch saves
+- `pipeline_stats_<timestamp>.json` — extraction statistics
 
-Система підтримує багатопотокову обробку для підвищення продуктивності. Детальну інформацію дивіться в [THREADING.md](THREADING.md).
+## License
 
-### Тестування продуктивності
-
-```bash
-python test_threading.py
-```
-
-Цей скрипт порівнює послідовну та багатопотокову обробку і показує метрики продуктивності.
+MIT — see [LICENSE](LICENSE) for details.

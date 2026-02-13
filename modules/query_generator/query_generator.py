@@ -1,5 +1,5 @@
 import json
-from typing import List
+from typing import List, Optional
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
@@ -21,7 +21,8 @@ class QueryGenerator(BaseQueryGenerator):
                  api_key: str,
                  model: str,
                  temperature: float,
-                 llm_parameters: dict = None
+                 llm_parameters: dict = None,
+                 prompt_template: Optional[str] = None,
                  ):
         self.llm = ChatOpenAI(
             api_key=api_key,
@@ -29,6 +30,7 @@ class QueryGenerator(BaseQueryGenerator):
             temperature=temperature,
             **llm_parameters if llm_parameters else {}
         )
+        self.prompt_template = prompt_template
 
     def generate(self, user_query: str, number_of_queries: int, location: str) -> List[str]:
         """
@@ -38,7 +40,7 @@ class QueryGenerator(BaseQueryGenerator):
         :param number_of_queries: Number of queries to generate
         :return: List of expanded search queries
         """
-        prompt = get_query_expansion_prompt()
+        prompt = get_query_expansion_prompt(template_override=self.prompt_template)
         data = {
             "user_query": user_query,
             "number_of_queries": number_of_queries,
@@ -59,12 +61,13 @@ if __name__ == "__main__":
     config = get_config()
     query_generator = QueryGenerator(
         api_key=config.OPENAI_API_KEY,
-        model="gpt-4.1-nano",
-        temperature=0.5,
+        model="gpt-5-nano",
+        temperature=1,
+        llm_parameters={"reasoning_effort": "low"}
     )
 
-    user_query = "Find roofing contractors in Texas"
-    expanded_queries = query_generator.generate(user_query, number_of_queries=50)
+    user_query = "Find real estate and construction developers in Canada working in residential, office, commercial, institutional and industrial sectors. Generate diverse search queries that explicitly cover all Canadian provinces, territories and major cities. Use variations like 'real estate developers in Ontario Canada', 'residential developers in Vancouver Canada', 'mixed-use developers in Quebec Canada'. Exclude job boards and career sites."
+    expanded_queries = query_generator.generate(user_query, number_of_queries=50, location="Canada")
     print("Expanded Queries:")
     for q in expanded_queries:
         print(f" - {q}")

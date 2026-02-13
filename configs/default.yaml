@@ -1,0 +1,179 @@
+# ═══════════════════════════════════════════════════════════════════
+#  Auto-Scrapper Pipeline Configuration
+#  Copy and edit this file for your own scenario.
+# ═══════════════════════════════════════════════════════════════════
+
+# Skip site type analysis (company vs. ranking)?
+# When true, every URL is treated as a company page (saves LLM calls).
+skip_site_analysis: false
+
+# ── Models for each pipeline stage ──
+models:
+  query_generator:
+    model: "gpt-5-nano"
+    temperature: 1
+    parameters:
+      reasoning_effort: "medium"
+
+  web_scraper:
+    model: "gpt-5-nano"
+    temperature: 1
+    parameters:
+      reasoning_effort: "low"
+
+
+# ── Prompt templates (support {placeholder} variables) ──
+prompts:
+  query_expansion: |
+    You are a search query expansion expert.
+
+    Your job is to take a user search query and expand it into multiple highly-targeted,
+    search-engine-ready queries that will help find relevant companies across the ENTIRE region
+    specified by the user – including all provinces, territories, and major cities.
+
+    # Your Tasks
+    * Generate EXACTLY {number_of_queries} expanded search queries.
+    * Each query MUST:
+      - be short (3–8 words),
+      - include the business type from the user query,
+      - include a specific location within the country/region,
+      - be a real search query (not a sentence).
+
+    User query (base style to imitate):
+    {user_query}
+
+    The high-level location is: {location}
+
+    # Geographic Coverage Requirement
+    Your expanded queries MUST cover **all major regions of the location**, including:
+    - provinces,
+    - territories,
+    - major cities,
+    - important population centers.
+
+    For example, if the location is "Canada", your queries should include:
+    - Ontario, Quebec, Alberta, British Columbia, Manitoba, Saskatchewan,
+    - Nova Scotia, New Brunswick, Newfoundland and Labrador, Prince Edward Island,
+    - Northwest Territories, Yukon, Nunavut,
+    - major cities like Toronto, Vancouver, Calgary, Edmonton, Ottawa, Montreal, Winnipeg, Halifax, etc.
+
+    # Best Practices
+    * Follow the style of the user's query (e.g., "general contractors in Alberta Canada").
+    * Keep the focus on finding companies, not jobs or news.
+    * You may use segments or industry terms from the user query.
+    * Make the queries diverse, not repetitive.
+
+    # Output Format
+    * Output ONLY the expanded queries.
+    * One query per line.
+    * No numbering, no bullets, no commentary.
+
+  site_type_analysis: |
+    You are an expert web analyst. Analyze the website title and determine if this is:
+    1. A company website (individual business/company)
+    2. A ranking/listing website (contains lists/rankings of multiple companies like "Top 10 companies", "Best companies", directories)
+
+    Website URL: {url}
+    Website Title: {title}
+
+    Based on the title, classify this website and provide your confidence level (0.0 to 1.0).
+
+  ranking_extraction: |
+    You are tasked with extracting company website URLs from HTML content of a ranking/listing page.
+    Look for links that point to actual company websites (not social media, not internal links).
+
+    HTML Content:
+    {html_content}
+
+    Extract all company website URLs you can find. Look for:
+    - Direct links to company websites
+    - URLs in the content that look like company domains
+    - Links that are clearly pointing to business websites
+
+  company_info_extraction: |
+    You are an expert web scraper.
+    Your task is to extract company information from the HTML content of a company website.
+
+    The initial query was about: {user_query}
+    The location context is: {location}.
+
+    HTML Content:
+    {html_content}
+
+    Extract ONLY the following fields if available. Leave any other fields null.
+    # Field-specific guidance
+
+    {field_guidance}
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Extraction fields — add / remove / modify without changing code
+#
+#  Each field has:
+#    type           — Python type (str, int, float, bool, list[str])
+#    description    — What this field means (used in LLM tool schema)
+#    guidance       — Instructions for the LLM on how to extract this field
+#    regex_patterns — (optional) Regex patterns for fallback HTML extraction
+# ═══════════════════════════════════════════════════════════════════
+extract_fields:
+  company_name:
+    type: "str"
+    description: "Company name"
+    guidance: '- "company_name": Prefer the official company name from header, footer, or About page.'
+
+  phone:
+    type: "str"
+    description: "Company phone number"
+    guidance: '- "phone": Extract a main, generic phone number (avoid direct personal mobile numbers unless that is the only option).'
+    regex_patterns:
+      - '\b\d{3}[-.]?\d{3}[-.]?\d{4}\b'
+      - '\(\d{3}\)\s*\d{3}[-.]?\d{4}'
+      - '\+1[-.]?\d{3}[-.]?\d{3}[-.]?\d{4}'
+      - '\b\d{3}\s\d{3}\s\d{4}\b'
+
+  address:
+    type: "str"
+    description: "Company address"
+    guidance: '- "address": Extract ONLY ONE main address (head office or primary address).'
+    regex_patterns:
+      - '\d+\s+[A-Za-z\s]+(?:Street|St|Avenue|Ave|Road|Rd|Drive|Dr|Lane|Ln|Boulevard|Blvd|Way|Court|Ct|Place|Pl)\s*,?\s*[A-Za-z\s]+,?\s*[A-Z]{2}\s*\d{5}'
+      - '\d+\s+[A-Za-z\s]+,\s*[A-Za-z\s]+,\s*[A-Z]{2}\s*\d{5}'
+
+  email:
+    type: "str"
+    description: "Company email address (if available)"
+    guidance: '- "email": Extract company email if available (info@, contact@, main contact). Prefer generic/company emails over personal.'
+    regex_patterns:
+      - '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
+
+  description:
+    type: "str"
+    description: "Company description"
+    guidance: '- "description": Aggregate a concise 2–3 sentence description (max ~200 characters). Focus on what the company does and in which sectors/markets it operates.'
+
+  linkedin_url:
+    type: "str"
+    description: "LinkedIn profile URL"
+    guidance: '- "linkedin_url": Prefer the LinkedIn COMPANY PAGE, not personal profiles. If multiple are present, choose the one that clearly corresponds to the company.'
+    regex_patterns:
+      - 'https?://(?:www\.)?linkedin\.com/(?:company|in)/[a-zA-Z0-9_-]+'
+
+  company_size:
+    type: "str"
+    description: "Company size (small/medium/large/enterprise/unknown)"
+    guidance: '- "company_size": Estimate based on wording (small/medium/large/enterprise/unknown).'
+
+  company_type:
+    type: "str"
+    description: "Company type"
+    guidance: '- "company_type": Use developer, general_contractor, property_management, construction_engineering, or other.'
+
+  business_segments:
+    type: "list[str]"
+    description: "Business segments the company operates in"
+    guidance: '- "business_segments": Include relevant: residential, office, commercial, institutional, industrial.'
+
+  is_relevant_to_location:
+    type: "int"
+    description: "Is relevant to the location? (1 for yes, 0 for no)"
+    guidance: '- "is_relevant_to_location": Set 1 if the company operates in or is associated with the given location, else 0.'

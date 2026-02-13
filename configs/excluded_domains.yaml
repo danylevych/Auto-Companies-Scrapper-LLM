@@ -1,0 +1,106 @@
+# ═══════════════════════════════════════════════════════════════════
+# Excluded Domains
+# URLs matching these domains will be skipped during scraping.
+# Add or remove domains as needed.
+# ═══════════════════════════════════════════════════════════════════
+
+# Social Media
+social_media:
+  - facebook.com
+  - twitter.com
+  - x.com
+  - instagram.com
+  - linkedin.com
+  - youtube.com
+  - tiktok.com
+  - pinterest.com
+  - snapchat.com
+  - reddit.com
+  - whatsapp.com
+  - telegram.org
+
+# Marketplaces & E-commerce
+marketplaces:
+  - amazon.com
+  - ebay.com
+  - etsy.com
+  - alibaba.com
+  - aliexpress.com
+  - shopify.com
+  - walmart.com
+  - target.com
+
+# Real Estate Aggregators
+real_estate:
+  - zillow.com
+  - realtor.com
+  - redfin.com
+  - trulia.com
+  - apartments.com
+  - rent.com
+
+# Job Sites
+job_sites:
+  - indeed.com
+  - glassdoor.com
+  - monster.com
+  - ziprecruiter.com
+  - careerbuilder.com
+
+# Review & Rating Sites
+reviews:
+  - yelp.com
+  - tripadvisor.com
+  - foursquare.com
+  - bbb.org
+  - trustpilot.com
+  - angie.com
+  - angieslist.com
+  - homeadvisor.com
+
+# Directory Sites
+directories:
+  - yellowpages.com
+  - whitepages.com
+  - superpages.com
+  - manta.com
+  - bizapedia.com
+
+# News & Media
+news:
+  - cnn.com
+  - bbc.com
+  - nytimes.com
+  - washingtonpost.com
+  - reuters.com
+  - bloomberg.com
+  - forbes.com
+
+# Tech & Software
+tech:
+  - google.com
+  - microsoft.com
+  - apple.com
+  - github.com
+  - stackoverflow.com
+
+# Government & Organizations
+government:
+  - irs.gov
+  - sba.gov
+  - wikipedia.org
+
+# Banking & Finance
+finance:
+  - bankofamerica.com
+  - chase.com
+  - wellsfargo.com
+  - paypal.com
+
+# Other Aggregators
+aggregators:
+  - craigslist.org
+  - groupon.com
+  - expedia.com
+  - booking.com
+  - hotels.com
